@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Ring this Mac whenever the beep-counter goes above 0.
 
+With -w/--wifi-mode it doesn't talk to the server at all: it rings once each
+time the Wi-Fi disconnects (for any reason), then re-arms when it reconnects.
+
 While running it keeps the Mac awake (even on battery with the lid closed) and
 turns on Low Power Mode. Both settings are put back when it exits, including
 after kill -9, by a small root watchdog started at launch.
 
-Usage: .venv/bin/python beep_listener.py [-n/--not-loud] [--url URL] [--key KEY]
+Usage: .venv/bin/python beep_listener.py [-n/--not-loud] [-w/--wifi-mode] [--url URL] [--key KEY]
 """
 
 import argparse
@@ -20,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import websockets
 from dotenv import dotenv_values
@@ -30,6 +34,8 @@ DEFAULT_SOUND = f"{RINGTONES}/Alarm.m4r"
 FALLBACK_SOUND = "/System/Library/Sounds/Sosumi.aiff"
 RING_SECONDS = 10
 GAP_SECONDS = 3
+WIFI_POLL_SECONDS = 1
+WIFI_DEBOUNCE_SECONDS = 3  # ignore blips shorter than this (e.g. roaming between access points)
 
 
 class Fatal(Exception):
@@ -140,9 +146,25 @@ async def play_for(sound: str, seconds: float) -> None:
                 proc.kill()
 
 
-async def ringer(base_url: str, key: str, sound: str, loud: bool, pending: asyncio.Event) -> None:
-    loop = asyncio.get_running_loop()
-    last_ring_end = float("-inf")
+class Ringer:
+    def __init__(self, sound: str, loud: bool) -> None:
+        self.sound = sound
+        self.loud = loud
+        self.last_ring_end = float("-inf")
+
+    async def ring(self, count: int) -> None:
+        loop = asyncio.get_running_loop()
+        if self.loud:
+            subprocess.run(["osascript", "-e", "set volume output volume 100 without output muted"])
+        for i in range(count):
+            # Keep the 3s gap even between batches (e.g. a /store that arrived mid-ring).
+            await asyncio.sleep(max(0.0, self.last_ring_end + GAP_SECONDS - loop.time()))
+            log(f"Ring {i + 1}/{count}")
+            await play_for(self.sound, RING_SECONDS)
+            self.last_ring_end = loop.time()
+
+
+async def server_ringer(base_url: str, key: str, ringer: Ringer, pending: asyncio.Event) -> None:
     while True:
         await pending.wait()
         pending.clear()
@@ -157,14 +179,49 @@ async def ringer(base_url: str, key: str, sound: str, loud: bool, pending: async
         if count <= 0:
             continue
         log(f"Counter was {count}: ringing {count} time(s)")
-        if loud:
-            subprocess.run(["osascript", "-e", "set volume output volume 100 without output muted"])
-        for i in range(count):
-            # Keep the 3s gap even between batches (e.g. a /store that arrived mid-ring).
-            await asyncio.sleep(max(0.0, last_ring_end + GAP_SECONDS - loop.time()))
-            log(f"Ring {i + 1}/{count}")
-            await play_for(sound, RING_SECONDS)
-            last_ring_end = loop.time()
+        await ringer.ring(count)
+
+
+# ---------------------------------------------------------------- wifi
+
+
+def wifi_interface() -> str:
+    out = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True).stdout
+    m = re.search(r"Hardware Port: Wi-Fi\s*\nDevice: (\S+)", out)
+    if not m:
+        raise Fatal("no Wi-Fi interface found")
+    return m.group(1)
+
+
+def wifi_connected(iface: str) -> bool:
+    """Connected = link up and an IPv4 address assigned (no sudo needed)."""
+    query = f"show State:/Network/Interface/{iface}/Link\nshow State:/Network/Interface/{iface}/IPv4\n"
+    out = subprocess.run(["scutil"], input=query, capture_output=True, text=True).stdout
+    return "Active : TRUE" in out and "Addresses" in out
+
+
+async def wifi_watch(is_connected: Callable[[], bool], ringer: Ringer) -> None:
+    """Ring once per disconnect; re-arm only after Wi-Fi comes back."""
+    loop = asyncio.get_running_loop()
+    armed = await asyncio.to_thread(is_connected)
+    log("Wi-Fi connected; will ring once if it disconnects." if armed else "Wi-Fi not connected; waiting for it to connect.")
+    down_since: float | None = None
+    while True:
+        await asyncio.sleep(WIFI_POLL_SECONDS)
+        if await asyncio.to_thread(is_connected):
+            down_since = None
+            if not armed:
+                armed = True
+                log("Wi-Fi connected; armed again.")
+            continue
+        if not armed:
+            continue
+        if down_since is None:
+            down_since = loop.time()
+        elif loop.time() - down_since >= WIFI_DEBOUNCE_SECONDS:
+            armed = False
+            log("Wi-Fi disconnected: ringing")
+            await ringer.ring(1)
 
 
 # ---------------------------------------------------------------- main
@@ -183,11 +240,21 @@ def load_key(cli_key: str | None) -> str:
 
 
 async def run(args: argparse.Namespace) -> None:
-    key = load_key(args.key)
-    base_url = args.url.rstrip("/")
-    ws_url = re.sub(r"^http", "ws", base_url) + "/ws"
     sound = args.sound or (DEFAULT_SOUND if os.path.exists(DEFAULT_SOUND) else FALLBACK_SOUND)
-    await asyncio.to_thread(check_key, base_url, key)
+    ringer = Ringer(sound, args.loud)
+    if args.wifi_mode:
+        iface = wifi_interface()
+        job = lambda _: wifi_watch(lambda: wifi_connected(iface), ringer)  # noqa: E731
+        what = f"Watching Wi-Fi ({iface})"
+    else:
+        key = load_key(args.key)
+        base_url = args.url.rstrip("/")
+        ws_url = re.sub(r"^http", "ws", base_url) + "/ws"
+        await asyncio.to_thread(check_key, base_url, key)
+        job = lambda pending: asyncio.gather(  # noqa: E731
+            listen(ws_url, key, pending), server_ringer(base_url, key, ringer, pending)
+        )
+        what = "Listening"
 
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
@@ -196,13 +263,9 @@ async def run(args: argparse.Namespace) -> None:
         loop.add_signal_handler(sig, main_task.cancel)
 
     caffeinate = None if args.no_power else keep_awake_on_low_power()
-    pending = asyncio.Event()
-    log(f"Listening (sound: {Path(sound).name}, {'not loud' if not args.loud else 'volume 100%'}). ^C to stop.")
+    log(f"{what} (sound: {Path(sound).name}, {'not loud' if not args.loud else 'volume 100%'}). ^C to stop.")
     try:
-        await asyncio.gather(
-            listen(ws_url, key, pending),
-            ringer(base_url, key, sound, args.loud, pending),
-        )
+        await job(asyncio.Event())
     except asyncio.CancelledError:
         log("Stopping")
     finally:
@@ -213,6 +276,10 @@ async def run(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-n", "--not-loud", dest="loud", action="store_false", help="don't set the volume to 100%%")
+    p.add_argument(
+        "-w", "--wifi-mode", action="store_true",
+        help="don't use the server; ring once whenever the Wi-Fi disconnects",
+    )
     p.add_argument("--url", default=DEFAULT_URL, help=f"server base URL (default {DEFAULT_URL})")
     p.add_argument("--key", help="API key (default: BEEP_API_KEY or the first key in .env)")
     p.add_argument("--sound", help=f"sound file to play (default {Path(DEFAULT_SOUND).name})")
