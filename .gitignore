@@ -1,0 +1,5 @@
+.env
+state.txt
+state.tmp
+.venv/
+__pycache__/
