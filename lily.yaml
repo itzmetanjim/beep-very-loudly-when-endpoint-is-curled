@@ -1,0 +1,27 @@
+# lily.yaml v1: how to set up and run this project (read by deploy tooling).
+lily: 1
+name: beep-very-loudly-when-endpoint-is-curled
+description: Counts hits on an endpoint and pushes them to listeners over WebSocket.
+kind: service
+
+runtime:
+  python: ">=3.13 <3.14"
+
+env:
+  file: .env
+  export: false
+  required: [API_KEYS]
+  optional: [STATE_FILE]
+
+setup:
+  - python-venv: { path: .venv, requirements: requirements.txt }
+
+processes:
+  - name: web
+    command: [.venv/bin/python, main.py]
+    restart: on-failure
+    listen:
+      - { port: 9063, host: 0.0.0.0, protocol: http }
+
+persist:
+  - { path: state.txt }
